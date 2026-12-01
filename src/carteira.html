@@ -81,6 +81,11 @@ button:focus-visible{outline:2px solid var(--green);outline-offset:2px}
 .opt{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-soft);font-weight:600;margin-left:auto;cursor:pointer}
 .opt select{font-family:var(--disp);font-size:12.5px;font-weight:600;color:var(--ink);border:1px solid var(--line);border-radius:6px;background:var(--surface);padding:7px 8px;cursor:pointer}
 .opt select:focus-visible{outline:2px solid var(--green);outline-offset:1px}
+.cpv{cursor:copy;border-bottom:1px dotted transparent;transition:border-color .15s, color .15s}
+.cpv:hover{border-bottom-color:currentColor}
+.cpv.cpv-ok{color:var(--pos, #1a7f4b)}
+.cpv.cpv-ok::after{content:' ✓ copiado';font-family:var(--mono);font-size:10px;font-weight:500}
+.sub-note{font-size:11px;color:var(--ink-soft);margin-top:4px;line-height:1.35}
 .cp{font-family:var(--mono);font-size:10px;font-weight:500;border:1px solid var(--line);background:var(--surface);color:var(--ink-soft);border-radius:4px;padding:2px 7px;margin-left:10px;cursor:pointer;vertical-align:1px}
 .cp:hover{border-color:var(--green);color:var(--green)}
 .cp.ok{border-color:var(--green);background:var(--green-soft);color:var(--green)}
@@ -342,6 +347,8 @@ function parseSheet(rows, dataFora){
         nome: name,
         liquido: liq ?? pos,           // SEMPRE valor líquido; posição só quando o relatório não traz a coluna
         liqProxy: liq == null,
+        bruto: pos ?? liq,             // posição bruta (antes de IR/IOF); sem a coluna, cai no líquido
+        brutoProxy: pos == null,
         aplicado: apl,
         dataApl: dapl,
         venc: blank(get(c.venc)) ? null : String(get(c.venc)).trim(),
@@ -374,9 +381,16 @@ function render(data){
       return t > base && t <= base + 12;
     }), 'liquido');
   }
+  // Bruto = posição antes de IR/IOF. A diferença para o líquido é o imposto que sairia num
+  // resgate hoje. Ativo sem coluna de posição no relatório entra pelo líquido (e a nota diz quantos).
+  const totBruto = soma(all,'bruto');
+  const semBruto = all.filter(i => i.brutoProxy).length;
+  const ir = totBruto - totLiq;
   document.getElementById('summary').style.display = 'grid';
   document.getElementById('summary').innerHTML = `
-    <div class="sum-cell hero"><div class="lbl">Patrimônio (valor líquido)</div><div class="val">${fmt(totLiq)}</div></div>
+    <div class="sum-cell hero"><div class="lbl">Patrimônio (valor líquido)</div><div class="val cpv" data-cpv="${totLiq}" title="Clique para copiar">${fmt(totLiq)}</div></div>
+    <div class="sum-cell"><div class="lbl">Patrimônio bruto</div><div class="val cpv" data-cpv="${totBruto}" title="Clique para copiar">${fmt(totBruto)}</div>
+      <div class="sub-note">${ir > 0.005 ? `IR/IOF num resgate hoje: ${fmt(ir)}` : 'sem diferença para o líquido'}${semBruto ? ` · ${semBruto} ${semBruto === 1 ? 'ativo sem' : 'ativos sem'} posição bruta no relatório (entra o líquido)` : ''}</div></div>
     <div class="sum-cell"><div class="lbl">Aplicado no mês da posição</div><div class="val">${fmt(totMes)}</div></div>
     <div class="sum-cell"><div class="lbl">Vence nos próx. 12 meses</div><div class="val">${venc12 == null ? '—' : fmt(venc12)}</div></div>
     <div class="sum-cell"><div class="lbl">Ativos</div><div class="val">${all.length}</div></div>`;
@@ -912,7 +926,7 @@ function rowAsset(i, flat){
     <td>${i.dataApl ?? '<span class="dim">—</span>'}</td>
     <td>${i.venc ?? '<span class="dim">—</span>'}</td>
     <td>${i.aplicado != null ? fmt(i.aplicado) : '<span class="dim">—</span>'}</td>${mes}
-    <td>${fmt(i.liquido)}${i.liqProxy ? '<span class="dim">°</span>' : ''}</td></tr>`;
+    <td><span class="cpv" data-cpv="${i.liquido ?? ''}" title="Clique para copiar o valor">${fmt(i.liquido)}</span>${i.liqProxy ? '<span class="dim">°</span>' : ''}</td></tr>`;
 }
 let copyGroups = [];
 function cpBtn(items){
@@ -933,6 +947,26 @@ function rowFoot(nome, items){
 /* ── copy to spreadsheet ── */
 const num  = n => n == null ? '' : n.toLocaleString('pt-BR',{minimumFractionDigits:2, maximumFractionDigits:2});
 const numF = n => n == null ? '0' : n.toFixed(2).replace('.', ',');  // sem separador de milhar: válido dentro de fórmula
+async function copiarTexto(text){
+  try{ await navigator.clipboard.writeText(text); return; }
+  catch(_){
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.setAttribute('readonly',''); ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;font-size:16px';
+    document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length);
+    document.execCommand('copy'); ta.remove();
+  }
+}
+// Clique num valor marcado com .cpv copia esse número sozinho, no formato que a planilha em
+// português lê como número (vírgula decimal, sem separador de milhar). Um handler só, por
+// delegação: vale para a tabela, os cards e o que for re-renderizado depois.
+document.addEventListener('click', async e => {
+  const el = e.target.closest('.cpv');
+  if (!el || el.dataset.cpv === '') return;
+  e.stopPropagation();
+  await copiarTexto(numF(+el.dataset.cpv));
+  el.classList.add('cpv-ok');
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove('cpv-ok'), 1200);
+});
 async function copyGroup(idx, btn){
   const items = copyGroups[idx];
   const modo = document.getElementById('opt-fmt').value;

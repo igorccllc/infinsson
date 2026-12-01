@@ -680,6 +680,11 @@ tr.sim-best td:first-child { border-left: 3px solid var(--accent); }
   border-radius: 10px;
   padding: 12px 14px;
 }
+.rm-sum-link { cursor: pointer; transition: border-color .15s, background .15s; }
+.rm-sum-link:hover, .rm-sum-link:focus-visible { border-color: var(--accent, #4f8ef7); background: rgba(79,142,247,.06); outline: none; }
+#hm-rent, #hm-pat, #hm-apo { scroll-margin-top: 16px; }
+.hm-flash { animation: hmFlash 1.2s ease-out; }
+@keyframes hmFlash { 0% { box-shadow: 0 0 0 2px rgba(79,142,247,.8); } 100% { box-shadow: 0 0 0 2px rgba(79,142,247,0); } }
 .rm-sum-label {
   font-size: 10.5px; font-weight: 600; text-transform: uppercase;
   letter-spacing: .7px; color: var(--text-dim); margin-bottom: 8px;

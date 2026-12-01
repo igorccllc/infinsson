@@ -1549,26 +1549,78 @@ function _coastRealRate() {
   return (1 + weightedReturn()/100) / (1 + ipca/100) - 1;
 }
 
-// Coast FI resolvendo o TEMPO: em quantos anos o patrimônio de hoje, sem mais
-// nenhum aporte, vira a meta.   meta = w0 × (1+r)^t  →  t = ln(meta/w0)/ln(1+r)
+// "Parar de aportar" não apaga as SAÍDAS que o plano já tem: objetivos (carro, casa,
+// educação), eventos e meses em que o gasto cadastrado passa da receita (renda que acaba
+// na Linha da Vida, aposentadoria). A Data da FI desconta tudo isso; se o Coast FI não
+// descontasse, ele podia chegar ANTES da FI com aporte — sem aportar e chegando antes.
+// Fluxo por mês = objetivos + eventos + min(0, sobra do plano). A sobra positiva (o aporte)
+// é exatamente o que o Coast FI tira, então FI com aporte ≤ Coast FI, sempre.
+// retireAtFI desligado aqui: no cenário Coast você ainda não bateu a meta, então segue
+// trabalhando até a idade de aposentadoria (a renda cobre o gasto, só não sobra).
+function coastFlows(months) {
+  const A = S.assumptions, keep = A.retireAtFI;
+  const g = goalFlows();
+  let p;
+  A.retireAtFI = false;
+  try { p = projectPath(months, 0, 0, 0, 0, g); } finally { A.retireAtFI = keep; }
+  const ev = {};
+  for (const e of S.events) ev[e.monthOffset] = (ev[e.monthOffset] || 0) + e.impact;
+  return p.map((x, m) => Math.min(0, x.savings) + (ev[m] || 0) + (g[m] || 0));
+}
+function _coastMonths() { return Math.max(600, Math.round((100 - currentAge()) * 12)); }
+
+// TEMPO: mês a mês, w ← w·(1+r) + fluxo (mesma ordem do projectPath). Infinity = as saídas
+// do plano não deixam o patrimônio chegar na meta sem aporte, nem até os 100 anos.
+function _coastAnos(f, w0, fin, rAnual) {
+  if (w0 >= fin) return 0;
+  if (rAnual <= 0) return null;
+  const rm = Math.pow(1 + rAnual, 1 / 12) - 1;
+  let w = w0;
+  for (let m = 0; m < f.length; m++) {
+    w = Math.max(0, w * (1 + rm) + f[m]);
+    if (w >= fin) return m / 12;     // mesma convenção do findFIDate (p.m)
+  }
+  return Infinity;
+}
+// VALOR: w_T = w0·(1+r)^T + Σ f_m·(1+r)^(T-1-m) ≥ meta  →  w0 ≥ meta/(1+r)^T − Σ f_m/(1+r)^(m+1).
+// O segundo termo é o valor presente das saídas até a aposentadoria (f < 0 → soma ao limiar).
+function _coastPVSaidas(f, rAnual, anos) {
+  const rm = Math.pow(1 + rAnual, 1 / 12) - 1, T = Math.round(anos * 12);
+  let pv = 0;
+  for (let m = 0; m < Math.min(T, f.length); m++) pv -= f[m] / Math.pow(1 + rm, m + 1);
+  return pv;                         // positivo = dinheiro que vai sair até lá
+}
+function _coastAlvo(f, fin, rAnual, anos) {
+  if (rAnual <= -1) return null;
+  return fin / Math.pow(1 + rAnual, anos) + _coastPVSaidas(f, rAnual, anos);
+}
+
+// Coast FI resolvendo o TEMPO: em quantos anos o patrimônio de hoje, sem mais nenhum
+// aporte (mas pagando as saídas do plano), vira a meta. null = retorno real ≤ 0.
 function coastFIYears() {
   const rReal = _coastRealRate();
   const w0 = investableWealth(), fin = fiNumber();
   if (w0 >= fin) return 0;
   if (rReal <= 0) return null;
-  return Math.log(fin / w0) / Math.log(1 + rReal);
+  return _coastAnos(coastFlows(_coastMonths()), w0, fin, rReal);
 }
 
-// Coast FI resolvendo o VALOR: quanto bastaria ter HOJE para, sem mais nenhum
-// aporte, chegar na meta na idade de aposentadoria.   w0 = meta ÷ (1+r)^t
-// É a mesma equação de coastFIYears() com a outra incógnita isolada, e usa a
-// MESMA taxa — por isso "estar acima deste valor" e "coastar em menos anos do
-// que faltam" são sempre equivalentes. null se o retorno real não for positivo.
+// Coast FI resolvendo o VALOR: quanto bastaria ter HOJE para, sem mais nenhum aporte,
+// chegar na meta na idade de aposentadoria. Mesma conta de coastFIYears() com a outra
+// incógnita isolada e a MESMA taxa e saídas — "acima do limiar" e "coasta antes de
+// aposentar" são equivalentes. null se o retorno real não for positivo.
 function coastFITarget() {
   const rReal = _coastRealRate();
   if (rReal <= 0) return null;
   const t = Math.max(0, (S.assumptions.retirementAge || 60) - currentAge());
-  return fiNumber() / Math.pow(1 + rReal, t);
+  return _coastAlvo(coastFlows(_coastMonths()), fiNumber(), rReal, t);
+}
+// Valor presente das saídas do plano até a aposentadoria (o que o limiar soma à meta descontada).
+function coastPVSaidas() {
+  const rReal = _coastRealRate();
+  if (rReal <= -1) return 0;
+  const t = Math.max(0, (S.assumptions.retirementAge || 60) - currentAge());
+  return _coastPVSaidas(coastFlows(_coastMonths()), rReal, t);
 }
 
 // Cobertura: % dos gastos médios que a renda passiva estimada já paga
@@ -1922,20 +1974,23 @@ const METRIC_DOCS = {
     const rReal = ((1 + weightedReturn()/100) / (1 + ipca/100) - 1) * 100;
     return {
       title: 'Coast FI',
-      what: 'O ponto em que o juro real sozinho já leva você à FI. Uma equação (meta = atual × (1+r)^t), duas leituras: em ANOS, quanto o seu patrimônio de hoje leva para virar a meta; em REAIS, quanto bastaria ter hoje para chegar lá na idade de aposentadoria.',
+      what: 'O ponto em que o juro real sozinho já leva você à FI: você para de aportar, mas continua pagando o que o plano já tem de saída (objetivos, eventos, meses em que o gasto passa da receita). Duas leituras da mesma conta: em ANOS, quanto o seu patrimônio de hoje leva para virar a meta; em REAIS, quanto bastaria ter hoje para chegar lá na idade de aposentadoria. Como só tira o aporte, nunca chega antes da Data da FI.',
       calc: (() => {
         const t = Math.max(0, (S.assumptions.retirementAge || 60) - currentAge());
         const alvo = coastFITarget();
         const w0 = investableWealth();
+        const cy = coastFIYears();
+        const pv = coastPVSaidas();
         const linhas = [
           ['Patrimônio investível hoje', fmt(w0)],
           ['Número FI (meta)', fmt(fiNumber())],
           ['Retorno real da carteira (premissa − IPCA)', fmtPct(rReal) + ' a.a.'],
           ['Anos até a aposentadoria', t + ' anos'],
-          ['TEMPO: ln(meta ÷ atual) ÷ ln(1 + r)', (coastFIYears() ?? 0).toFixed(1) + ' anos'],
+          ['Saídas do plano até lá, a valor presente', fmt(pv)],
+          ['TEMPO: mês a mês, patrimônio × (1 + r) − saídas', cy == null ? '—' : isFinite(cy) ? cy.toFixed(1) + ' anos' : 'nunca (as saídas consomem antes)'],
         ];
         if (alvo != null) {
-          linhas.push(['VALOR: meta ÷ (1 + r) elevado a ' + t, fmt(alvo)]);
+          linhas.push(['VALOR: meta ÷ (1 + r)^' + t + ' + saídas a valor presente', fmt(alvo)]);
           linhas.push([w0 >= alvo ? '= já passou do limiar por' : '= falta para o limiar', fmt(Math.abs(w0 - alvo))]);
         }
         return linhas;
@@ -3656,12 +3711,13 @@ function _buildReturnsCard() {
   const sum = monthsSummary();
   const MESES = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
 
-  const sumBlock = (label, o) => {
+  const sumBlock = (label, o, alvo) => {
     const tot = o.pos + o.neg;
     const pPct = tot ? (o.pos / tot * 100) : 0;
     const nPct = tot ? (o.neg / tot * 100) : 0;
     return `
-      <div class="rm-sum-block">
+      <div class="rm-sum-block rm-sum-link" role="button" tabindex="0" title="Ver o mapa de calor"
+           onclick="goHeatmap('${alvo}')" onkeydown="if(event.key==='Enter')goHeatmap('${alvo}')">
         <div class="rm-sum-label">${label}</div>
         <div class="rm-sum-row"><span class="rm-dot green"></span>Positivos<b>${o.pos}</b><span class="rm-sum-pct">${fmtPct(pPct)}</span></div>
         <div class="rm-sum-row"><span class="rm-dot red"></span>Negativos<b>${o.neg}</b><span class="rm-sum-pct">${fmtPct(nPct)}</span></div>
@@ -3682,11 +3738,11 @@ function _buildReturnsCard() {
     <div class="card mt-16">
       <div class="card-title">Rentabilidade Mensal</div>
       <div class="rm-summary grid-3">
-        ${sumBlock('Rentabilidade', sum.rent)}
-        ${sumBlock('Patrimônio', sum.pat)}
-        ${sumBlock('Aporte', sum.apo)}
+        ${sumBlock('Rentabilidade', sum.rent, 'hm-rent')}
+        ${sumBlock('Patrimônio', sum.pat, 'hm-pat')}
+        ${sumBlock('Aporte', sum.apo, 'hm-apo')}
       </div>
-      <div class="table-wrap"><table class="returns-matrix"><thead>${head}</thead><tbody>${rows}</tbody></table></div>
+      <div class="table-wrap" id="hm-rent"><table class="returns-matrix"><thead>${head}</thead><tbody>${rows}</tbody></table></div>
       <div class="rm-legend"><span>− pior mês</span><div class="rm-legend-bar"></div><span>melhor mês +</span></div>
     </div>`;
 }
@@ -3732,13 +3788,71 @@ function _buildGrowthCard() {
   const anoRow = `<tr class="rm-ano"><th>Ano</th>${accY.map(acc =>
     `<td style="background-color:${heatColor(acc, accMax)};font-weight:700;border-top:1px solid var(--border)">${fmtPct(acc * 100)}</td>`).join('')}</tr>`;
   return `
-    <div class="card mt-16">
+    <div class="card mt-16" id="hm-pat">
       <div class="card-title">Crescimento do Patrimônio Mensal</div>
       <div class="text-sm text-muted mb-8">Quanto o patrimônio total cresceu em cada mês, somando aporte, mercado e imóvel. A rentabilidade (acima) mostra só o que a carteira rendeu; aqui o seu depósito também conta.</div>
       <div class="table-wrap"><table class="returns-matrix"><thead>${head}</thead><tbody>${rows}${anoRow}</tbody></table></div>
       <div class="rm-legend"><span>− encolheu</span><div class="rm-legend-bar"></div><span>cresceu +</span></div>
       <div style="font-size:11px;color:var(--text-dim);margin-top:8px">Fonte: coluna D da planilha (Crescimento Patrimônio). ${nCalc ? `${nCalc} ${nCalc === 1 ? 'mês sem a coluna foi recalculado' : 'meses sem a coluna foram recalculados'} como Δ patrimônio ÷ patrimônio anterior. ` : ''}A linha Ano compõe os meses (ano parcial = acumulado até o último mês). A cor satura nos 10% de meses mais extremos, pra um aporte grande no começo não apagar o resto.</div>
     </div>`;
+}
+
+// Aporte mensal (h.apo, total — inclui imóvel), em R$. Resgate líquido do mês fica negativo.
+function aporteMatrix() {
+  const grid = {}, yearsSet = new Set(), abs = [];
+  for (const h of HISTORICAL) {
+    if (h.apo == null || h.apo === '' || !isFinite(h.apo)) continue;
+    const [y, m] = h.d.split('-').map(Number);
+    yearsSet.add(y);
+    (grid[y] = grid[y] || {})[m - 1] = +h.apo;
+    if (+h.apo) abs.push(Math.abs(+h.apo));
+  }
+  // Mesma lógica do crescimento: satura no p90, pra um bônus/venda grande não apagar o resto.
+  abs.sort((a, b) => a - b);
+  const p90 = abs.length ? abs[Math.floor((abs.length - 1) * 0.9)] : 1;
+  return { years: [...yearsSet].sort((a, b) => a - b), grid, maxAbs: p90 || 1 };
+}
+
+// Valor curto pra caber na célula: 8,5k · 120k · 1,25M (sem "R$").
+function fmtKc(v) {
+  const a = Math.abs(v), s = v < 0 ? '−' : '';
+  if (a >= 1e6) return s + (a / 1e6).toFixed(2).replace('.', ',') + 'M';
+  if (a >= 1e5) return s + Math.round(a / 1e3) + 'k';
+  if (a >= 1e3) return s + (a / 1e3).toFixed(1).replace('.', ',') + 'k';
+  return s + Math.round(a);
+}
+
+function _buildAporteHeatCard() {
+  const { years, grid, maxAbs } = aporteMatrix();
+  if (!years.length) return '';
+  const MESES = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
+  const cor = v => v ? heatColor(Math.sign(v) * Math.min(Math.abs(v), maxAbs), maxAbs) : '';
+  const head = `<tr><th></th>${years.map(y => `<th>${y}</th>`).join('')}</tr>`;
+  const rows = MESES.map((mn, mi) => `<tr><th>${mn}</th>${years.map(y => {
+    const v = grid[y]?.[mi];
+    return v === undefined ? '<td></td>' : `<td style="background-color:${cor(v)}" title="${fmt(v)}">${fmtKc(v)}</td>`;
+  }).join('')}</tr>`).join('');
+  const totY = years.map(y => Object.values(grid[y] || {}).reduce((s, v) => s + v, 0));
+  const medY = years.map(y => { const v = Object.values(grid[y] || {}); return v.length ? v.reduce((s, x) => s + x, 0) / v.length : 0; });
+  const totMax = Math.max(...totY.map(Math.abs), 1), medMax = Math.max(...medY.map(Math.abs), 1);
+  const linha = (rot, arr, mx, sep) => `<tr class="rm-ano"><th>${rot}</th>${arr.map(v =>
+    `<td style="background-color:${heatColor(v, mx)};font-weight:700${sep ? ';border-top:1px solid var(--border)' : ''}" title="${fmt(v)}">${fmtKc(v)}</td>`).join('')}</tr>`;
+  return `
+    <div class="card mt-16" id="hm-apo">
+      <div class="card-title">Aporte Mensal</div>
+      <div class="text-sm text-muted mb-8">Quanto entrou (ou saiu) de dinheiro novo em cada mês, em R$. Passe o mouse para ver o valor exato.</div>
+      <div class="table-wrap"><table class="returns-matrix"><thead>${head}</thead><tbody>${rows}${linha('Total', totY, totMax, true)}${linha('Média', medY, medMax, false)}</tbody></table></div>
+      <div class="rm-legend"><span>− resgatou</span><div class="rm-legend-bar"></div><span>aportou +</span></div>
+      <div style="font-size:11px;color:var(--text-dim);margin-top:8px">Fonte: coluna Aporte do Histórico (aporte total, inclui imóvel). Média = total do ano ÷ meses com dado (ano parcial = só os meses que já passaram). A cor satura nos 10% de meses mais extremos.</div>
+    </div>`;
+}
+
+// Clique nos blocos Rentabilidade/Patrimônio/Aporte: rola até o mapa de calor e pisca.
+function goHeatmap(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  el.classList.remove('hm-flash'); void el.offsetWidth; el.classList.add('hm-flash');
 }
 
 // Decomposição: quanto veio de aporte (bolso, TOTAL — inclui imóvel) vs juros (rendimento
@@ -4309,6 +4423,7 @@ function renderDashboard() {
 
     ${_buildReturnsCard()}
     ${_buildGrowthCard()}
+    ${_buildAporteHeatCard()}
     ${_buildAporteRendimentoCard()}
     ${_buildMilestonesCard()}
   `;
@@ -8121,8 +8236,8 @@ function renderFI() {
       </div>
       <div class="kpi">
         <div class="kpi-label">Coast FI ${infoBtn('coastfi')}</div>
-        <div class="kpi-value" style="color:${coastY !== null && coastY <= 20 ? 'var(--green)' : 'var(--yellow)'}">${coastY === 0 ? 'Atingido ✓' : coastY !== null ? coastY.toFixed(1) + ' anos' : '—'}</div>
-        <div class="kpi-sub">${coastY === 0 ? 'juros sozinhos já sustentam a meta' : coastY !== null ? `sem nunca mais aportar, FI aos ${Math.round(currentAge() + coastY)} anos` : 'retorno real ≤ 0'}</div>
+        <div class="kpi-value" style="color:${coastY !== null && coastY <= 20 ? 'var(--green)' : 'var(--yellow)'}">${coastY === 0 ? 'Atingido ✓' : coastY === Infinity ? 'Não chega' : coastY !== null ? coastY.toFixed(1) + ' anos' : '—'}</div>
+        <div class="kpi-sub">${coastY === 0 ? 'juros sozinhos já sustentam a meta' : coastY === Infinity ? 'sem aporte, as saídas do plano consomem o patrimônio antes da meta' : coastY !== null ? `sem nunca mais aportar (pagando objetivos e saídas do plano), FI aos ${Math.round(currentAge() + coastY)} anos` : 'retorno real ≤ 0'}</div>
         ${(() => {
           // A mesma métrica em reais: o limiar. coastFITarget() usa a mesma taxa
           // de coastFIYears(), então os dois nunca se contradizem.
@@ -10154,13 +10269,13 @@ function computeInsights() {
 
   // ── Coast FI: aportar já virou escolha?
   const cyIns = coastFIYears();
-  if (cyIns != null && cyIns > 0) {
+  if (cyIns != null && cyIns > 0 && isFinite(cyIns)) {
     const coastAge = Math.ceil(age + cyIns);
     const retAge = S.assumptions.retirementAge || 60;
     if (coastAge <= retAge) {
       push('good', 'Coast FI',
         `Se parar de aportar hoje, a FI chega aos ${coastAge} anos — antes da sua aposentadoria (${retAge})`,
-        `Só o juro real composto sobre os ${fmtK(investableWealth())} atuais alcança a meta em ~${cyIns.toFixed(1).replace('.', ',')} anos. <b>Aportar deixou de ser obrigação e virou acelerador</b>: cada aporte antecipa a data, mas o plano já se sustenta sem ele. Isso muda o peso de decisões como trocar de trabalho ou reduzir ritmo.`,
+        `Só o juro real composto sobre os ${fmtK(investableWealth())} atuais, já pagando os objetivos e saídas do plano, alcança a meta em ~${cyIns.toFixed(1).replace('.', ',')} anos. <b>Aportar deixou de ser obrigação e virou acelerador</b>: cada aporte antecipa a data, mas o plano já se sustenta sem ele. Isso muda o peso de decisões como trocar de trabalho ou reduzir ritmo.`,
         null);
     }
   }
@@ -11333,10 +11448,11 @@ function _rpSec1(c) {
       rwG.infinite ? `o juro real de ${_rpPct(rwG.rReal * 100)} a.a. sozinho já cobre o gasto médio — o patrimônio nunca acaba`
         : `${(rwG.months / 12).toFixed(1).replace('.', ',')} anos com a carteira rendendo ${_rpPct(rwG.rReal * 100)} real a.a. enquanto é consumida`,
       rwG.infinite ? 'rp-pos' : ''),
-    _rpKpi('Coast FI', coastY === 0 ? 'atingido' : coastY == null ? '—' : `${coastY.toFixed(1).replace('.', ',')} anos`,
+    _rpKpi('Coast FI', coastY === 0 ? 'atingido' : coastRaw === Infinity && c.invest > 0 ? 'não chega' : coastY == null ? '—' : `${coastY.toFixed(1).replace('.', ',')} anos`,
       (coastY === 0 ? 'o juro real sozinho já leva à meta — aportar virou escolha'
+        : coastRaw === Infinity && c.invest > 0 ? 'sem aporte, os objetivos e saídas do plano consomem o patrimônio antes da meta'
         : coastY == null ? (c.invest > 0 ? 'retorno real esperado ≤ 0: sem aporte, o patrimônio não cresce em poder de compra' : 'sem patrimônio investível, não há o que coastar')
-        : `sem nunca mais aportar, a meta chega aos ${Math.round(currentAge() + coastY)} anos`) +
+        : `sem nunca mais aportar (mas pagando os objetivos e saídas do plano), a meta chega aos ${Math.round(currentAge() + coastY)} anos`) +
       (alvoCo != null && alvoCo > 0 && coastY !== 0 ? ` · limiar ${fmt(alvoCo)} hoje (${_rpPct(c.invest / alvoCo * 100)} atingido) · ${_rpSecRef('fi')}` : ''),
       coastY === 0 ? 'rp-pos' : coastY == null ? 'rp-neg' : ''),
   ], 3);
@@ -12817,9 +12933,10 @@ function _rpSec8(c) {
   const items = [];
   if (coast === 0) items.push(`<b>Coast FI: atingido.</b> O patrimônio investível já passou o Número FI — aportar virou irrelevante para a meta.`);
   else if (coast == null) items.push(`<b>Coast FI: indefinido.</b> O retorno real esperado da carteira é zero ou negativo, então o patrimônio não cresce sozinho em poder de compra.`);
+  else if (!isFinite(coast)) items.push(`<b>Coast FI: não chega.</b> Sem aporte, os objetivos e as saídas que o plano já tem consomem o patrimônio antes de ele virar a meta — aqui o aporte ainda é o que sustenta o plano.`);
   else {
     const coastAge = Math.round(c.age + coast);
-    items.push(`<b>Coast FI em ${coast.toFixed(1).replace('.', ',')} anos</b> (aos ${coastAge}): se você parasse de aportar hoje e só deixasse o juro real de ${_rpPct(weightedReturnReal())} compor, a meta seria atingida nessa idade. ` +
+    items.push(`<b>Coast FI em ${coast.toFixed(1).replace('.', ',')} anos</b> (aos ${coastAge}): se você parasse de aportar hoje, continuasse pagando os objetivos e saídas do plano e só deixasse o juro real de ${_rpPct(weightedReturnReal())} compor, a meta seria atingida nessa idade. ` +
       (coastAge <= (S.assumptions.retirementAge || 60)
         ? `Como isso cabe antes dos ${S.assumptions.retirementAge || 60} anos, <b>aportar já é escolha, não obrigação</b> — o que muda o peso de decisões de carreira.`
         : `Ainda passa dos ${S.assumptions.retirementAge || 60} anos, então o aporte continua sendo parte necessária do plano.`));
@@ -12851,6 +12968,9 @@ function _rpSec8(c) {
   // então os dois números nunca podem divergir.
   const alvoCoast = coastFITarget();
   const anosApos = Math.max(0, (S.assumptions.retirementAge || 60) - c.age);
+  // Saídas do plano mês a mês: o simulador recalcula o valor presente delas com o r e os anos digitados.
+  window._rpCoastF = coastFlows(_coastMonths());
+  const pvSaidas = coastPVSaidas();
   if (alvoCoast != null) {
     const gap = c.invest - alvoCoast;
     const pctCoast = alvoCoast > 0 ? c.invest / alvoCoast * 100 : 0;
@@ -12877,9 +12997,12 @@ function _rpSec8(c) {
       `<tr><td class="lbl">Retorno real esperado</td>` +
       `<td class="n">${inp('rp-co-ret', +weightedReturnReal().toFixed(2), 0.25, -5, '% a.a.', weightedReturnReal())}</td>` +
       `<td class="rp-dim">nominal de ${_rpPct(weightedReturn())} descontado o IPCA de ${_rpPct(c.ipca)}</td></tr>` +
+      `<tr><td class="lbl">Saídas do plano até lá</td>` +
+      `<td class="n" id="rp-co-pv">${fmt(pvSaidas)}</td>` +
+      `<td class="rp-dim">objetivos, eventos e meses de gasto acima da receita, a valor presente</td></tr>` +
       `<tr class="grp"><td>Coast FI — bastaria ter hoje</td>` +
       `<td class="n" id="rp-co-alvo">${fmt(alvoCoast)}</td>` +
-      `<td>meta ÷ (1 + r)<sup id="rp-co-exp">${anosApos}</sup> — o principal que, sozinho, vira a meta na data</td></tr>` +
+      `<td>meta ÷ (1 + r)<sup id="rp-co-exp">${anosApos}</sup> + saídas — o principal que, sem aporte, vira a meta na data</td></tr>` +
       `<tr><td class="lbl">Patrimônio investível hoje</td>` +
       `<td class="n">${inp('rp-co-pat', Math.round(c.invest), 10000, 0, 'R$')}</td>` +
       `<td class="rp-dim">carteira cadastrada, sem imóvel</td></tr>` +
@@ -12887,8 +13010,8 @@ function _rpSec8(c) {
       `<td class="n ${gap >= 0 ? 'rp-pos' : 'rp-neg'}" id="rp-co-gap">${fmt(Math.abs(gap))}</td>` +
       `<td id="rp-co-pct">${_rpPct(pctCoast)} do limiar</td></tr>` +
       `<tr><td class="lbl rp-dim">Coasta em</td>` +
-      `<td class="n rp-dim" id="rp-co-anosr">${coast == null ? '—' : coast.toFixed(1).replace('.', ',') + ' anos'}</td>` +
-      `<td class="rp-dim" id="rp-co-anosd">ln(meta ÷ patrimônio) ÷ ln(1 + r) — a mesma equação lida pelo outro lado</td></tr>`,
+      `<td class="n rp-dim" id="rp-co-anosr">${coast == null ? '—' : !isFinite(coast) ? 'não chega' : coast.toFixed(1).replace('.', ',') + ' anos'}</td>` +
+      `<td class="rp-dim" id="rp-co-anosd">mês a mês, patrimônio × (1 + r) − saídas — a mesma conta lida pelo outro lado</td></tr>`,
       null, 'rp-t-sm');
     html += `<div class="rp-simbar">` +
       `<span class="rp-simhint">Os quatro campos acima são editáveis — mexa em qualquer um e o limiar, a diferença e os anos se recalculam.</span>` +
@@ -12897,13 +13020,14 @@ function _rpSec8(c) {
     html += `<div id="rp-co-call">` + _rpCall(gap >= 0 ? 'pos' : '',
       gap >= 0 ? `Você já passou do Coast FI` : `Faltam ${fmt(Math.abs(gap))} para o Coast FI`,
       gap >= 0
-        ? `Bastariam <b>${fmt(alvoCoast)}</b> hoje para chegar em ${fmt(c.fin)} aos ${S.assumptions.retirementAge || 60} só com juro real, e você tem <b>${fmt(c.invest)}</b>. ` +
+        ? `Bastariam <b>${fmt(alvoCoast)}</b> hoje para chegar em ${fmt(c.fin)} aos ${S.assumptions.retirementAge || 60} só com juro real, já pagando as saídas do plano, e você tem <b>${fmt(c.invest)}</b>. ` +
           `Todo aporte daqui pra frente <b>antecipa</b> a data — não é mais o que a torna possível.`
         : `Com <b>${fmt(alvoCoast)}</b> hoje, o juro real de ${_rpPct(weightedReturnReal())} entregaria os ${fmt(c.fin)} aos ${S.assumptions.retirementAge || 60} sem mais nenhum aporte. ` +
           `Você está em <b>${_rpPct(pctCoast)}</b> desse limiar. ` +
           `É um marco anterior à independência e mais perto: a partir dele, parar de aportar deixa de adiar a meta.`) + `</div>`;
-    html += `<p class="rp-note">Mesma equação do “Coast FI em ${coast == null ? '—' : coast.toFixed(1).replace('.', ',')} anos” acima (<code>meta = atual × (1+r)ᵗ</code>), resolvida para o <b>valor</b> em vez do <b>tempo</b>. ` +
-      `Os dois usam o mesmo retorno real, então dizem a mesma coisa de dois jeitos — se um mudar, o outro muda junto. ` +
+    html += `<p class="rp-note">Mesma conta do “Coast FI em ${coast == null ? '—' : !isFinite(coast) ? '—' : coast.toFixed(1).replace('.', ',')} anos” acima (<code>meta = atual × (1+r)ᵗ − saídas</code>), resolvida para o <b>valor</b> em vez do <b>tempo</b>. ` +
+      `Os dois usam o mesmo retorno real e as mesmas saídas, então dizem a mesma coisa de dois jeitos — se um mudar, o outro muda junto. ` +
+      `Parar de aportar não cancela os objetivos nem os meses em que o gasto passa da receita: eles continuam saindo da carteira, como na Data da FI. Por isso o Coast FI nunca chega antes dela. ` +
       `Retorno real contra meta em R$ de hoje: as duas pontas na mesma moeda, ao contrário de boa parte das calculadoras de Coast FI, que misturam retorno nominal com meta em valores de hoje e devolvem um limiar otimista demais.</p>`;
   }
 
@@ -13615,27 +13739,31 @@ function _rpCoastSim() {
   const r = vRet / 100;
 
   const simulando = [meta, anos, ret, pat].some(el => Math.abs(parseFloat(el.value) - parseFloat(el.dataset.real)) > 1e-9);
-  const alvo = r > -1 ? vMeta / Math.pow(1 + r, vAnos) : null;
+  // Mesmas saídas do plano que o relatório usou, reavaliadas com o r e os anos digitados.
+  const f = window._rpCoastF || [];
+  const pv = r > -1 ? _coastPVSaidas(f, r, vAnos) : null;
+  const alvo = r > -1 ? _coastAlvo(f, vMeta, r, vAnos) : null;
   const gap = (alvo == null) ? null : vPat - alvo;
   const pct = (alvo > 0) ? vPat / alvo * 100 : null;
   // o mesmo par de leituras: o tempo que o patrimônio simulado levaria
-  const tAnos = (r > 0 && vPat > 0 && vMeta > vPat) ? Math.log(vMeta / vPat) / Math.log(1 + r)
-              : (vPat >= vMeta && vMeta > 0) ? 0 : null;
+  const tRaw = vMeta > 0 ? _coastAnos(f, vPat, vMeta, r) : null;
+  const tAnos = tRaw == null || !isFinite(tRaw) ? null : tRaw;
 
   const set = (id, txt, cls) => {
     const el = g(id); if (!el) return;
     el.innerHTML = txt;
     if (cls !== undefined) el.className = cls;
   };
+  set('rp-co-pv', pv == null ? '—' : fmt(pv));
   set('rp-co-alvo', alvo == null ? '—' : fmt(alvo));
   set('rp-co-exp', String(vAnos));
   set('rp-co-gapl', gap == null ? 'Diferença' : gap >= 0 ? 'Excedente sobre o Coast FI' : 'Falta para o Coast FI');
   set('rp-co-gap', gap == null ? '—' : fmt(Math.abs(gap)), 'n ' + (gap >= 0 ? 'rp-pos' : 'rp-neg'));
   set('rp-co-pct', pct == null ? '—' : _rpPct(pct) + ' do limiar');
-  set('rp-co-anosr', tAnos == null ? (r <= 0 ? 'nunca' : '—') : tAnos === 0 ? 'já atingida' : tAnos.toFixed(1).replace('.', ',') + ' anos',
+  set('rp-co-anosr', tAnos == null ? (r <= 0 || tRaw === Infinity ? 'não chega' : '—') : tAnos === 0 ? 'já atingida' : tAnos.toFixed(1).replace('.', ',') + ' anos',
       'n rp-dim');
   set('rp-co-anosd', tAnos == null || tAnos === 0
-    ? 'ln(meta ÷ patrimônio) ÷ ln(1 + r) — a mesma equação lida pelo outro lado'
+    ? 'mês a mês, patrimônio × (1 + r) − saídas — a mesma conta lida pelo outro lado'
     : `com ${vAnos} ${vAnos === 1 ? 'ano' : 'anos'} disponíveis, ${tAnos <= vAnos ? '<b>cabe</b>' : '<b>não cabe</b>'} — e é por isso que ${tAnos <= vAnos ? 'o patrimônio está acima' : 'está abaixo'} do limiar`,
     'rp-dim');
 
