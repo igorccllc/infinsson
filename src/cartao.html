@@ -52,6 +52,9 @@
   .card .nome { font-size: 12px; color: var(--ink-2); margin-bottom: 6px; }
   .card .valor { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .card .sub { font-size: 11.5px; color: var(--ink-3); margin-top: 4px; }
+  .card.clic { cursor: pointer; transition: border-color .15s, background .15s; }
+  .card.clic:hover, .card.clic:focus-visible { border-color: var(--accent); outline: none; }
+  .card.ativo { border-color: var(--accent); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--accent); }
 
   .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin: 18px 0 14px; }
   .tabs button { background: none; border: none; border-bottom: 2px solid transparent; color: var(--ink-2); padding: 9px 14px; font-size: 13.5px; cursor: pointer; margin-bottom: -1px; }
@@ -379,6 +382,7 @@ function salvarDB(db) { try { localStorage.setItem(KEY, JSON.stringify(db)); ret
 let db = carregarDB();
 if (Object.values(db.faturas).map(reclassificar).some(Boolean)) salvarDB(db);
 let sel = null, aba = 'lanc', filtroCard = null, busca = '';
+let filtroTipo = null;   // null = todos · 'avista' · 'parcela' — ligado pelo clique nos cards
 let ordem = { col: null, dir: 1 };   // null = ordem em que aparece na fatura
 let ultimoArquivo = null;   // guarda o PDF pra re-tentar se a senha estiver errada
 
@@ -429,7 +433,7 @@ async function processar(buf, senha) {
     cartoes: f.cartoes, subtotais: f.subtotais, lancs: f.lancs, conferencia: conf, savedAt: Date.now(),
   };
   if (!salvarDB(db)) mostrarMsg('warn', 'Fatura lida, mas <b>não coube no armazenamento do navegador</b> — ela some ao recarregar.');
-  sel = key; filtroCard = null; busca = ''; aba = 'lanc';
+  sel = key; filtroCard = null; filtroTipo = null; busca = ''; aba = 'lanc';
   document.getElementById('senha').value = '';
   ultimoArquivo = null;
   render();
@@ -471,13 +475,33 @@ function render() {
   const fut = parcelasFuturas(f);
   const futKeys = Object.keys(fut.porMes).sort();
   const soma = arr => arr.reduce((s, l) => s + l.valor, 0);
+  // Clique no card filtra os lançamentos que formam aquele número (alvo) ou abre a aba dele.
+  // Clicar de novo no card ativo volta para todos.
+  const ativoCard = aba === 'parc' ? 'futuro' : aba === 'lanc' ? (filtroTipo || 'todos') : null;
   document.getElementById('cards').innerHTML = [
-    ['Total da fatura', brl(f.total), `vence ${esc(f.venc)} · mínimo ${brl(f.minimo)}`],
-    ['À vista', brl(soma(avista)), `${avista.length} lançamento${avista.length === 1 ? '' : 's'}`],
-    ['Parcelas deste mês', brl(soma(parc)), `${parc.length} parcela${parc.length === 1 ? '' : 's'}`],
-    ['Já comprometido à frente', brl(fut.total), futKeys.length ? `nas próximas faturas, até ${mesLabel(futKeys[futKeys.length - 1])}` : 'nenhuma parcela em aberto'],
-    ['Fechamento', f.fechamento ? esc(f.fechamento.slice(0, 5)) : '—', f.proxFechamento ? `próximo ${esc(f.proxFechamento.slice(0, 5))} · melhor dia ${esc((f.melhorDia || '').slice(0, 5))}` : ''],
-  ].map(([n, v, s]) => `<div class="card"><div class="nome">${n}</div><div class="valor">${v}</div><div class="sub">${s}</div></div>`).join('');
+    ['Total da fatura', brl(f.total), `vence ${esc(f.venc)} · mínimo ${brl(f.minimo)}`, 'todos'],
+    ['À vista', brl(soma(avista)), `${avista.length} lançamento${avista.length === 1 ? '' : 's'}`, 'avista'],
+    ['Parcelas deste mês', brl(soma(parc)), `${parc.length} parcela${parc.length === 1 ? '' : 's'}`, 'parcela'],
+    ['Já comprometido à frente', brl(fut.total), futKeys.length ? `nas próximas faturas, até ${mesLabel(futKeys[futKeys.length - 1])}` : 'nenhuma parcela em aberto', 'futuro'],
+    ['Fechamento', f.fechamento ? esc(f.fechamento.slice(0, 5)) : '—', f.proxFechamento ? `próximo ${esc(f.proxFechamento.slice(0, 5))} · melhor dia ${esc((f.melhorDia || '').slice(0, 5))}` : '', null],
+  ].map(([n, v, s, alvo]) => alvo
+    ? `<div class="card clic ${ativoCard === alvo ? 'ativo' : ''}" data-alvo="${alvo}" role="button" tabindex="0" title="${alvo === 'futuro' ? 'Ver as parcelas futuras' : alvo === 'todos' ? 'Ver todos os lançamentos' : 'Filtrar a lista por ' + n.toLowerCase()}"><div class="nome">${n}</div><div class="valor">${v}</div><div class="sub">${s}</div></div>`
+    : `<div class="card"><div class="nome">${n}</div><div class="valor">${v}</div><div class="sub">${s}</div></div>`).join('');
+  document.querySelectorAll('#cards .card.clic').forEach(c => {
+    const ir = () => {
+      const a = c.dataset.alvo;
+      if (a === 'futuro') { aba = 'parc'; }
+      else {
+        const novo = a === 'todos' ? null : a;
+        filtroTipo = (aba === 'lanc' && filtroTipo === novo) ? null : novo;
+        aba = 'lanc';
+      }
+      render();
+      document.getElementById('tabs')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+    c.addEventListener('click', ir);
+    c.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ir(); } });
+  });
 
   const TABS = [['lanc', 'Lançamentos'], ['parc', 'Parcelas futuras'], ['rec', 'Recorrentes'], ['hist', 'Histórico de faturas']];
   document.getElementById('tabs').innerHTML = TABS.map(([k, l]) =>
@@ -501,7 +525,7 @@ let comCabecalho = (() => { try { return localStorage.getItem('cartao_copia_cabe
 function htmlLancamentos(f) {
   const q = busca.trim().toUpperCase();
   const vis = f.lancs.map((l, i) => ({ l, i }))
-    .filter(({ l }) => (!filtroCard || l.card === filtroCard) && (!q || l.desc.toUpperCase().includes(q)));
+    .filter(({ l }) => (!filtroCard || l.card === filtroCard) && (!filtroTipo || l.tipo === filtroTipo) && (!q || l.desc.toUpperCase().includes(q)));
   const CHAVE = {
     data: x => x.l.data, estab: x => x.l.estab.toUpperCase(), valor: x => x.l.valor,
     parc: x => x.l.px ? x.l.py - x.l.px : -1,                   // parcela: quantas ainda faltam
@@ -528,7 +552,10 @@ function htmlLancamentos(f) {
       <td class="num ${l.valor < 0 ? 'pos' : ''}">${brl(l.valor)}</td>
     </tr>`).join('') || '<tr><td colspan="6" class="dim">Nenhum lançamento nesse filtro.</td></tr>';
   const somaVis = vis.filter(({ l }) => l.tipo !== 'pagamento').reduce((s, { l }) => s + l.valor, 0);
-  return `<div class="barra">${chips}<span class="esp"></span>
+  const chipTipo = filtroTipo
+    ? `<div class="chips"><span class="chip ativo" id="limpaTipo" title="Mostrar todos os lançamentos">${filtroTipo === 'avista' ? 'Só à vista' : 'Só parcelas'} ✕</span></div>`
+    : '';
+  return `<div class="barra">${chipTipo}${chips}<span class="esp"></span>
       <input type="text" id="busca" placeholder="Buscar estabelecimento..." value="${esc(busca)}"></div>
     <div class="selbar" id="selbar"></div>
     <div class="tabela-wrap"><table>
@@ -632,7 +659,9 @@ async function copiarSelecao() {
 }
 
 function ligarFiltrosLanc() {
-  document.querySelectorAll('.chip').forEach(c => c.addEventListener('click', () => { filtroCard = c.dataset.card || null; render(); }));
+  document.querySelectorAll('.chip[data-card]').forEach(c => c.addEventListener('click', () => { filtroCard = c.dataset.card || null; render(); }));
+  const lt = document.getElementById('limpaTipo');
+  if (lt) lt.addEventListener('click', () => { filtroTipo = null; render(); });
   const b = document.getElementById('busca');
   if (b) b.addEventListener('input', () => {
     busca = b.value;
@@ -771,7 +800,7 @@ dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('drag
 document.getElementById('senha').addEventListener('keydown', e => {
   if (e.key === 'Enter' && ultimoArquivo) processar(ultimoArquivo, e.target.value);
 });
-document.getElementById('sel').addEventListener('change', e => { sel = e.target.value; filtroCard = null; render(); });
+document.getElementById('sel').addEventListener('change', e => { sel = e.target.value; filtroCard = null; filtroTipo = null; render(); });
 document.getElementById('remover').addEventListener('click', () => {
   const f = faturaSel(); if (!f) return;
   if (!confirm(`Remover a fatura com vencimento em ${f.venc}?`)) return;

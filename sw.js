@@ -1,4 +1,4 @@
-const CACHE = 'finplan-20261201141727';
+const CACHE = 'finplan-20261218093551';
 const PRECACHE = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
